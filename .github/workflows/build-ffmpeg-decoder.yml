@@ -1,0 +1,90 @@
+# Construit l'AAR du décodeur FFmpeg (repli logiciel AC3, E-AC3 et DTS) sur un runner Ubuntu.
+#
+# Pourquoi ce fichier existe : le script de compilation officiel est du bash qui appelle make, donc
+# il lui faut Linux. Plutôt que d'installer WSL, un JDK et le NDK sur la machine de développement
+# (plus d'un gigaoctet de téléchargements), on laisse un runner GitHub le faire une fois et on
+# récupère le fichier produit.
+#
+# Utilisation : onglet Actions du dépôt → "Build FFmpeg decoder AAR" → "Run workflow".
+# À la fin, l'AAR est téléchargeable dans les artefacts de l'exécution. Le déposer ensuite dans
+# app/libs/ et reconstruire l'application normalement. Voir FFMPEG_EXTENSION.md.
+#
+# Ce workflow n'a pas besoin du code de Neptune : il ne clone que media3 et FFmpeg. Il peut donc
+# tout aussi bien vivre seul dans un dépôt vide créé pour l'occasion.
+
+name: Build FFmpeg decoder AAR
+
+on:
+  workflow_dispatch:
+    inputs:
+      media3_version:
+        description: "Version de media3 — doit être celle de app/build.gradle.kts"
+        required: true
+        default: "1.4.0"
+      decoders:
+        description: "Décodeurs à activer, séparés par des espaces"
+        required: true
+        default: "ac3 eac3 dca"
+      android_abi:
+        description: "Niveau d'API de compilation de FFmpeg — celui du module media3, pas celui de Neptune"
+        required: true
+        default: "21"
+      ndk_version:
+        description: "Version du NDK (r26b recommandée par androidx/media)"
+        required: true
+        default: "r26b"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # Le NDK est téléchargé explicitement plutôt que pris parmi ceux préinstallés sur le runner :
+      # androidx/media recommande une version précise, et celle du runner change sans prévenir.
+      - name: NDK ${{ inputs.ndk_version }}
+        run: |
+          set -eux
+          curl -fsSL -o ndk.zip \
+            "https://dl.google.com/android/repository/android-ndk-${{ inputs.ndk_version }}-linux.zip"
+          unzip -q ndk.zip -d "$HOME"
+          echo "NDK_PATH=$HOME/android-ndk-${{ inputs.ndk_version }}" >> "$GITHUB_ENV"
+
+      - name: Cloner media3 ${{ inputs.media3_version }}
+        run: git clone https://github.com/androidx/media.git --branch "${{ inputs.media3_version }}" --depth 1 media
+
+      # https plutôt que le git:// de la documentation officielle : le port 9418 est bloqué sur
+      # beaucoup de réseaux, et ce miroir sert exactement les mêmes sources.
+      - name: Cloner FFmpeg 6.0
+        run: |
+          set -eux
+          cd media/libraries/decoder_ffmpeg/src/main/jni
+          git clone https://git.ffmpeg.org/ffmpeg.git --branch=release/6.0 --depth=1
+
+      - name: Compiler FFmpeg (${{ inputs.decoders }})
+        run: |
+          set -eux
+          cd media
+          FFMPEG_MODULE_PATH="$(pwd)/libraries/decoder_ffmpeg/src/main"
+          cd "${FFMPEG_MODULE_PATH}/jni"
+          ./build_ffmpeg.sh \
+            "${FFMPEG_MODULE_PATH}" "${NDK_PATH}" "linux-x86_64" "${{ inputs.android_abi }}" \
+            ${{ inputs.decoders }}
+
+      - name: Assembler l'AAR
+        run: |
+          set -eux
+          cd media
+          ./gradlew :lib-decoder-ffmpeg:assembleRelease
+
+      - name: Publier l'artefact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lib-decoder-ffmpeg-${{ inputs.media3_version }}
+          path: media/libraries/decoder_ffmpeg/buildout/outputs/aar/*.aar
+          if-no-files-found: error
